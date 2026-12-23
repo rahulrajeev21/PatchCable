@@ -516,9 +516,22 @@ ui_update_and_render :: proc(ui: ^UI_State, sb: ^Switchboard, fb: ^plat.Frame_Bu
 		}
 
 		fb_fill_rect(fb, mx0 + 18, ry + 8, mw - 36, 1, rgba(48, 56, 72))
-		fb_draw_text(fb, mx0 + 20, ry + 20, "TIP (SILENT CHROME -> OBS):", 1, rgba(244, 114, 182))
-		fb_draw_text(fb, mx0 + 20, ry + 36, "Drag chrome.exe -> CABLE Input (V-BUS). Record CABLE Output in OBS.", 1, rgba(203, 213, 225))
-		fb_draw_text(fb, mx0 + 20, ry + 56, "DATA & LOGS:  %LOCALAPPDATA%\\PatchCable\\", 1, rgba(148, 163, 184))
+		when ODIN_OS == .Windows {
+			TIP_TITLE :: "TIP (SILENT CHROME -> OBS):"
+			TIP_TEXT  :: "Drag chrome.exe -> CABLE Input (V-BUS). Record CABLE Output in OBS."
+			DATA_DIR  :: "%LOCALAPPDATA%\\PatchCable\\"
+		} else when ODIN_OS == .Darwin {
+			TIP_TITLE :: "TIP (SILENT CHROME -> OBS):"
+			TIP_TEXT  :: "Drag Google Chrome -> BlackHole 2ch (V-BUS). Record BlackHole 2ch in OBS."
+			DATA_DIR  :: "~/Library/Application Support/PatchCable/"
+		} else {
+			TIP_TITLE :: "TIP (SILENT CHROME -> OBS):"
+			TIP_TEXT  :: "Drag Google Chrome -> a virtual sink (V-BUS). Record its monitor in OBS."
+			DATA_DIR  :: "~/.local/share/PatchCable/"
+		}
+		fb_draw_text(fb, mx0 + 20, ry + 20, TIP_TITLE, 1, rgba(244, 114, 182))
+		fb_draw_text(fb, mx0 + 20, ry + 36, TIP_TEXT, 1, rgba(203, 213, 225))
+		fb_draw_text(fb, mx0 + 20, ry + 56, "DATA & LOGS:  " + DATA_DIR, 1, rgba(148, 163, 184))
 	}
 
 	return action

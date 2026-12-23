@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>PatchCable</string>
+	<key>CFBundleIdentifier</key><string>com.github.codeheavy.patchcable</string>
+	<key>CFBundleExecutable</key><string>patchcable</string>
+	<key>CFBundleIconFile</key><string>patchcable</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>LSMinimumSystemVersion</key><string>14.4</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>PatchCable captures the apps you plug in, to play them on the outputs you choose.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PatchCable listens to the inputs you plug in, to play them on the outputs you choose.</string>
+</dict>
+</plist>

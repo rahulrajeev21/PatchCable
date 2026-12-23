@@ -60,17 +60,19 @@ ring_write :: proc "contextless" (rb: ^Ring_Buffer, src: [^]f32, count: u32) -> 
 }
 
 ring_read :: proc "contextless" (rb: ^Ring_Buffer, dst: [^]f32, count: u32) -> u32 {
-	if count == 0 {
-		return 0
-	}
-	w := sync.atomic_load_explicit(&rb.write_pos, .Acquire)
-	r := sync.atomic_load_explicit(&rb.read_pos, .Relaxed)
-	avail := w - r
-	to_read := min(count, avail)
+	n := ring_peek(rb, dst, count)
+	ring_skip(rb, n)
+	return n
+}
+
+// Copies samples without removing them. Only the reading thread may call this.
+ring_peek :: proc "contextless" (rb: ^Ring_Buffer, dst: [^]f32, count: u32) -> u32 {
+	to_read := min(count, ring_available_read(rb))
 	if to_read == 0 {
 		return 0
 	}
 
+	r := sync.atomic_load_explicit(&rb.read_pos, .Relaxed)
 	idx := r & RING_BUFFER_MASK
 	first_chunk := min(to_read, RING_BUFFER_CAPACITY - idx)
 	for i in 0 ..< first_chunk {
@@ -80,9 +82,13 @@ ring_read :: proc "contextless" (rb: ^Ring_Buffer, dst: [^]f32, count: u32) -> u
 	for i in 0 ..< second_chunk {
 		dst[first_chunk + i] = rb.data[i]
 	}
-
-	sync.atomic_store_explicit(&rb.read_pos, r + to_read, .Release)
 	return to_read
+}
+
+// Removes samples. Only the reading thread may call this, with at most ring_available_read samples.
+ring_skip :: proc "contextless" (rb: ^Ring_Buffer, count: u32) {
+	r := sync.atomic_load_explicit(&rb.read_pos, .Relaxed)
+	sync.atomic_store_explicit(&rb.read_pos, r + count, .Release)
 }
 
 ring_trim_backlog :: proc "contextless" (rb: ^Ring_Buffer, max_buffered: u32) -> u32 {

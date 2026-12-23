@@ -1,24 +1,13 @@
 package core
 
 import "core:sync"
+import "core:thread"
 import plat "../platform"
 
 MAX_ACTIVE_SOURCES :: 32
 MAX_ACTIVE_DESTS   :: 32
 MAX_ACTIVE_LINKS   :: 64
 MIX_TEMP_SAMPLES   :: 4096
-
-Route_Link :: struct {
-	active:       bool,
-	cable_id:     Cable_ID,
-	source_idx:   int,
-	dest_idx:     int,
-	ring:         Ring_Buffer,
-	resampler:    Resampler,
-	gain:         f32,
-	muted:        bool,
-	peak_level:   f32,
-}
 
 Source_Stream :: struct {
 	active:      bool,
@@ -30,6 +19,7 @@ Source_Stream :: struct {
 	peak_level:  f32,
 	engine:      ^Audio_Engine,
 	self_idx:    int,
+	in_callback: bool,
 }
 
 Dest_Stream :: struct {
@@ -40,6 +30,14 @@ Dest_Stream :: struct {
 	peak_level:  f32,
 	engine:      ^Audio_Engine,
 	self_idx:    int,
+	in_callback: bool,
+}
+
+// An app that the OS plays on one of its cables' destinations by itself.
+App_Redirect :: struct {
+	active:  bool,
+	pid:     u32,
+	dest_id: Node_ID,
 }
 
 Audio_Engine :: struct {
@@ -51,9 +49,7 @@ Audio_Engine :: struct {
 	dests:         [MAX_ACTIVE_DESTS]Dest_Stream,
 	links:         [MAX_ACTIVE_LINKS]Route_Link,
 
-	os_direct_count: int,
-
-	reconciling:   u32,
+	redirects:     [MAX_ACTIVE_SOURCES]App_Redirect,
 }
 
 engine_init :: proc(eng: ^Audio_Engine, sb: ^Switchboard, backend: ^plat.Audio_Backend) {
@@ -64,33 +60,78 @@ engine_init :: proc(eng: ^Audio_Engine, sb: ^Switchboard, backend: ^plat.Audio_B
 }
 
 engine_shutdown :: proc(eng: ^Audio_Engine) {
-	engine_close_all_streams(eng)
+	for i in 0 ..< MAX_ACTIVE_LINKS {
+		if eng.links[i].active {
+			link_remove(eng, &eng.links[i])
+		}
+	}
+	close_unused_streams(eng)
+	for i in 0 ..< MAX_ACTIVE_SOURCES {
+		if eng.redirects[i].active {
+			redirect_release(eng, &eng.redirects[i])
+		}
+	}
+}
+
+// Stops both audio threads from using a link. Once this returns, its slot can be used again.
+@(private="file")
+link_remove :: proc(eng: ^Audio_Engine, link: ^Route_Link) {
+	sync.atomic_store(&link.active, false)
+	for sync.atomic_load(&eng.sources[link.source_idx].in_callback) ||
+	    sync.atomic_load(&eng.dests[link.dest_idx].in_callback) {
+		thread.yield()
+	}
 }
 
 @(private="file")
-engine_close_all_streams :: proc(eng: ^Audio_Engine) {
-	sync.atomic_store_explicit(&eng.reconciling, 1, .Release)
-	if eng.backend != nil && eng.backend.close_stream != nil {
-		for i in 0 ..< MAX_ACTIVE_SOURCES {
-			if eng.sources[i].active && eng.sources[i].handle != plat.INVALID_STREAM {
-				eng.backend.close_stream(eng.backend.ctx, eng.sources[i].handle)
-			}
-			eng.sources[i].active = false
-			eng.sources[i].handle = plat.INVALID_STREAM
-		}
-		for i in 0 ..< MAX_ACTIVE_DESTS {
-			if eng.dests[i].active && eng.dests[i].handle != plat.INVALID_STREAM {
-				eng.backend.close_stream(eng.backend.ctx, eng.dests[i].handle)
-			}
-			eng.dests[i].active = false
-			eng.dests[i].handle = plat.INVALID_STREAM
-		}
+close_stream :: proc(eng: ^Audio_Engine, handle: ^plat.Stream_Handle) {
+	if handle^ != plat.INVALID_STREAM && eng.backend != nil && eng.backend.close_stream != nil {
+		eng.backend.close_stream(eng.backend.ctx, handle^)
 	}
+	handle^ = plat.INVALID_STREAM
+}
+
+@(private="file")
+close_unused_streams :: proc(eng: ^Audio_Engine) {
+	source_used: [MAX_ACTIVE_SOURCES]bool
+	dest_used:   [MAX_ACTIVE_DESTS]bool
 	for i in 0 ..< MAX_ACTIVE_LINKS {
-		eng.links[i].active = false
+		if eng.links[i].active {
+			source_used[eng.links[i].source_idx] = true
+			dest_used[eng.links[i].dest_idx] = true
+		}
 	}
-	eng.os_direct_count = 0
-	sync.atomic_store_explicit(&eng.reconciling, 0, .Release)
+	for i in 0 ..< MAX_ACTIVE_SOURCES {
+		s := &eng.sources[i]
+		if s.active && !source_used[i] {
+			close_stream(eng, &s.handle)
+			s.active = false
+			clear_meter(eng, s.node_id)
+		}
+	}
+	for i in 0 ..< MAX_ACTIVE_DESTS {
+		d := &eng.dests[i]
+		if d.active && !dest_used[i] {
+			close_stream(eng, &d.handle)
+			d.active = false
+			clear_meter(eng, d.node_id)
+		}
+	}
+}
+
+@(private="file")
+clear_meter :: proc(eng: ^Audio_Engine, id: Node_ID) {
+	if n := find_node(eng.sb, id); n != nil {
+		n.peak_level = 0
+	}
+}
+
+@(private="file")
+redirect_release :: proc(eng: ^Audio_Engine, r: ^App_Redirect) {
+	if eng.backend != nil && eng.backend.reset_app_default_output != nil {
+		eng.backend.reset_app_default_output(eng.backend.ctx, r.pid)
+	}
+	r^ = {}
 }
 
 @(private="file")
@@ -100,9 +141,8 @@ on_source_capture :: proc "c" (user_data: rawptr, samples: [^]f32, frame_count: 
 		return
 	}
 	eng := src.engine
-	if sync.atomic_load_explicit(&eng.reconciling, .Acquire) != 0 {
-		return
-	}
+	sync.atomic_store(&src.in_callback, true)
+	defer sync.atomic_store(&src.in_callback, false)
 
 	src.format = format
 	sample_count := frame_count * format.channels
@@ -111,17 +151,8 @@ on_source_capture :: proc "c" (user_data: rawptr, samples: [^]f32, frame_count: 
 
 	for i in 0 ..< MAX_ACTIVE_LINKS {
 		link := &eng.links[i]
-		if link.active && link.source_idx == src.self_idx {
-			max_buf := (format.sample_rate / 16) * format.channels
-			if max_buf < 1024 {
-				max_buf = 1024
-			}
-			if ring_available_read(&link.ring) > max_buf {
-				if ring_available_write(&link.ring) < sample_count {
-					continue
-				}
-			}
-			ring_write(&link.ring, samples, sample_count)
+		if sync.atomic_load(&link.active) && link.source_idx == src.self_idx {
+			link_write(link, samples, frame_count, format)
 		}
 	}
 }
@@ -138,69 +169,15 @@ on_dest_render :: proc "c" (user_data: rawptr, samples: [^]f32, frame_count: u32
 	}
 
 	eng := dst.engine
-	if sync.atomic_load_explicit(&eng.reconciling, .Acquire) != 0 {
-		return
-	}
+	sync.atomic_store(&dst.in_callback, true)
+	defer sync.atomic_store(&dst.in_callback, false)
 
 	dst.format = format
-	temp_buf: [MIX_TEMP_SAMPLES]f32
-
 	for i in 0 ..< MAX_ACTIVE_LINKS {
 		link := &eng.links[i]
-		if !link.active || link.dest_idx != dst.self_idx {
-			continue
+		if sync.atomic_load(&link.active) && link.dest_idx == dst.self_idx {
+			link_mix(link, samples, frame_count, format)
 		}
-		src := &eng.sources[link.source_idx]
-		if !src.active {
-			continue
-		}
-		src_fmt := src.format
-		if src_fmt.sample_rate == 0 || src_fmt.channels == 0 {
-			src_fmt = format
-		}
-
-		max_buf := (src_fmt.sample_rate / 12) * src_fmt.channels
-		if max_buf < 1024 {
-			max_buf = 1024
-		}
-		ring_trim_backlog(&link.ring, max_buf)
-
-		needed_src_frames: u32
-		if src_fmt.sample_rate == format.sample_rate {
-			needed_src_frames = frame_count
-		} else {
-			ratio := f64(src_fmt.sample_rate) / f64(format.sample_rate)
-			needed_src_frames = u32(f64(frame_count) * ratio) + 2
-		}
-
-		max_temp_frames := u32(MIX_TEMP_SAMPLES) / src_fmt.channels
-		if needed_src_frames > max_temp_frames {
-			needed_src_frames = max_temp_frames
-		}
-
-		avail_samples := ring_available_read(&link.ring)
-		avail_frames := avail_samples / src_fmt.channels
-		to_read_frames := min(needed_src_frames, avail_frames)
-		if to_read_frames == 0 {
-			link.peak_level *= 0.85
-			continue
-		}
-
-		read_samples := ring_read(&link.ring, raw_data(temp_buf[:]), to_read_frames * src_fmt.channels)
-		read_frames := read_samples / src_fmt.channels
-
-		_, _, link_peak := mix_add_resampled(
-			&link.resampler,
-			raw_data(temp_buf[:]),
-			read_frames,
-			src_fmt,
-			samples,
-			frame_count,
-			format,
-			link.gain,
-			link.muted,
-		)
-		link.peak_level = link_peak
 	}
 
 	clamp_audio_buffer(samples[:sample_count])
@@ -281,63 +258,28 @@ engine_sync :: proc(eng: ^Audio_Engine) {
 	engine_rebuild_routes(eng)
 }
 
+// Changes only what differs from the cables, so that the other cables keep playing.
 engine_rebuild_routes :: proc(eng: ^Audio_Engine) {
-	engine_close_all_streams(eng)
-
 	sb := eng.sb
-	backend := eng.backend
+	update_redirects(eng)
 
-	app_os_dest_pid:    [MAX_ACTIVE_SOURCES]u32
-	app_os_dest_node:   [MAX_ACTIVE_SOURCES]Node_ID
-	app_os_count := 0
-
-	sync.atomic_store_explicit(&eng.reconciling, 1, .Release)
-
-	if backend.set_app_default_output != nil {
-		for i in 0 ..< MAX_CABLES {
-			c := &sb.cables[i]
-			if !c.active {
-				continue
-			}
-			src := find_node(sb, c.source_id)
-			dst := find_node(sb, c.dest_id)
-			if src == nil || dst == nil || src.kind != .App_Output {
-				continue
-			}
-
-			already := false
-			for j in 0 ..< app_os_count {
-				if app_os_dest_pid[j] == src.pid {
-					already = true
-					break
-				}
-			}
-			if !already && app_os_count < MAX_ACTIVE_SOURCES {
-				chosen_dst := dst
-				for k in 0 ..< MAX_CABLES {
-					c2 := &sb.cables[k]
-					if c2.active && c2.source_id == src.id {
-						d2 := find_node(sb, c2.dest_id)
-						if d2 != nil && d2.kind == .Virtual_Output {
-							chosen_dst = d2
-							break
-						}
-					}
-				}
-				if backend.set_app_default_output(backend.ctx, src.pid, node_device_id(chosen_dst)) {
-					app_os_dest_pid[app_os_count] = src.pid
-					app_os_dest_node[app_os_count] = chosen_dst.id
-					app_os_count += 1
-					eng.os_direct_count += 1
-				}
-			}
+	for i in 0 ..< MAX_ACTIVE_LINKS {
+		link := &eng.links[i]
+		if !link.active {
+			continue
+		}
+		c := find_cable(sb, link.cable_id)
+		if c == nil || is_played_by_os(eng, c) {
+			link_remove(eng, link)
+		} else {
+			link_set_gain(link, c.gain, c.muted)
 		}
 	}
+	close_unused_streams(eng)
 
-	link_count := 0
 	for i in 0 ..< MAX_CABLES {
 		c := &sb.cables[i]
-		if !c.active {
+		if !c.active || find_link(eng, c.id) != nil || is_played_by_os(eng, c) {
 			continue
 		}
 		src := find_node(sb, c.source_id)
@@ -345,21 +287,8 @@ engine_rebuild_routes :: proc(eng: ^Audio_Engine) {
 		if src == nil || dst == nil {
 			continue
 		}
-
-		if src.kind == .App_Output && !c.muted && abs(c.gain - 1.0) < 0.01 {
-			os_handled := false
-			for j in 0 ..< app_os_count {
-				if app_os_dest_pid[j] == src.pid && app_os_dest_node[j] == dst.id {
-					os_handled = true
-					break
-				}
-			}
-			if os_handled {
-				continue
-			}
-		}
-
-		if link_count >= MAX_ACTIVE_LINKS {
+		link := find_free_link(eng)
+		if link == nil {
 			break
 		}
 		s_idx := ensure_source_slot(eng, src)
@@ -367,39 +296,166 @@ engine_rebuild_routes :: proc(eng: ^Audio_Engine) {
 		if s_idx < 0 || d_idx < 0 {
 			continue
 		}
-
-		link := &eng.links[link_count]
-		link^ = {}
-		link.active = true
+		link_init(link, c.gain, c.muted)
 		link.cable_id = c.id
 		link.source_idx = s_idx
 		link.dest_idx = d_idx
-		link.gain = c.gain
-		link.muted = c.muted
-		ring_init(&link.ring)
-		resampler_reset(&link.resampler)
-		link_count += 1
+		sync.atomic_store(&link.active, true)
+	}
+	// A slot is left over if only one end of a cable got one.
+	close_unused_streams(eng)
+
+	open_streams(eng)
+}
+
+@(private="file")
+find_link :: proc(eng: ^Audio_Engine, id: Cable_ID) -> ^Route_Link {
+	for i in 0 ..< MAX_ACTIVE_LINKS {
+		if eng.links[i].active && eng.links[i].cable_id == id {
+			return &eng.links[i]
+		}
+	}
+	return nil
+}
+
+@(private="file")
+find_free_link :: proc(eng: ^Audio_Engine) -> ^Route_Link {
+	for i in 0 ..< MAX_ACTIVE_LINKS {
+		if !eng.links[i].active {
+			return &eng.links[i]
+		}
+	}
+	return nil
+}
+
+@(private="file")
+find_redirect :: proc(eng: ^Audio_Engine, pid: u32) -> ^App_Redirect {
+	for i in 0 ..< MAX_ACTIVE_SOURCES {
+		if eng.redirects[i].active && eng.redirects[i].pid == pid {
+			return &eng.redirects[i]
+		}
+	}
+	return nil
+}
+
+// Whether the OS plays this cable, so that no audio has to pass through PatchCable.
+@(private="file")
+is_played_by_os :: proc(eng: ^Audio_Engine, c: ^Cable) -> bool {
+	src := find_node(eng.sb, c.source_id)
+	if src == nil || src.kind != .App_Output || c.muted || abs(c.gain - 1.0) >= 0.01 {
+		return false
+	}
+	r := find_redirect(eng, src.pid)
+	return r != nil && r.dest_id == c.dest_id
+}
+
+// The destination that the OS should play an app on: a virtual one if there is a cable to one, or else the first.
+@(private="file")
+choose_redirect_dest :: proc(sb: ^Switchboard, app: ^Node) -> ^Node {
+	chosen: ^Node
+	for i in 0 ..< MAX_CABLES {
+		c := &sb.cables[i]
+		if !c.active || c.source_id != app.id {
+			continue
+		}
+		dst := find_node(sb, c.dest_id)
+		if dst == nil {
+			continue
+		}
+		if dst.kind == .Virtual_Output {
+			return dst
+		}
+		if chosen == nil {
+			chosen = dst
+		}
+	}
+	return chosen
+}
+
+@(private="file")
+update_redirects :: proc(eng: ^Audio_Engine) {
+	sb := eng.sb
+	backend := eng.backend
+	if backend.set_app_default_output == nil {
+		return
 	}
 
-	sync.atomic_store_explicit(&eng.reconciling, 0, .Release)
+	// Give apps without cables their own output back.
+	for i in 0 ..< MAX_ACTIVE_SOURCES {
+		r := &eng.redirects[i]
+		if !r.active {
+			continue
+		}
+		app := find_node_by_pid(sb, r.pid)
+		if app == nil || choose_redirect_dest(sb, app) == nil {
+			redirect_release(eng, r)
+		}
+	}
+
+	for i in 0 ..< MAX_NODES {
+		app := &sb.nodes[i]
+		if !app.present || app.kind != .App_Output {
+			continue
+		}
+		dst := choose_redirect_dest(sb, app)
+		if dst == nil {
+			continue
+		}
+		r := find_redirect(eng, app.pid)
+		if r != nil && r.dest_id == dst.id {
+			continue
+		}
+		if r == nil {
+			for j in 0 ..< MAX_ACTIVE_SOURCES {
+				if !eng.redirects[j].active {
+					r = &eng.redirects[j]
+					break
+				}
+			}
+		}
+		if r == nil {
+			continue
+		}
+		if backend.set_app_default_output(backend.ctx, app.pid, node_device_id(dst)) {
+			r^ = {active = true, pid = app.pid, dest_id = dst.id}
+		} else if r.active {
+			redirect_release(eng, r)
+		}
+	}
+}
+
+// Opens the streams that are not open yet, and those that have stopped working.
+@(private="file")
+open_streams :: proc(eng: ^Audio_Engine) {
+	sb := eng.sb
+	backend := eng.backend
+
+	is_open :: proc(eng: ^Audio_Engine, handle: ^plat.Stream_Handle) -> bool {
+		if handle^ == plat.INVALID_STREAM {
+			return false
+		}
+		get_format := eng.backend.get_stream_format
+		if get_format != nil && get_format(eng.backend.ctx, handle^).sample_rate == 0 {
+			close_stream(eng, handle)
+			return false
+		}
+		return true
+	}
 
 	for i in 0 ..< MAX_ACTIVE_DESTS {
 		d := &eng.dests[i]
-		if !d.active {
+		if !d.active || is_open(eng, &d.handle) {
 			continue
 		}
 		node := find_node(sb, d.node_id)
 		if node != nil && backend.open_render_device != nil {
 			d.handle = backend.open_render_device(backend.ctx, node_device_id(node), on_dest_render, d)
-			if d.handle != plat.INVALID_STREAM && backend.get_stream_format != nil {
-				d.format = backend.get_stream_format(backend.ctx, d.handle)
-			}
 		}
 	}
 
 	for i in 0 ..< MAX_ACTIVE_SOURCES {
 		s := &eng.sources[i]
-		if !s.active {
+		if !s.active || is_open(eng, &s.handle) {
 			continue
 		}
 		node := find_node(sb, s.node_id)
@@ -414,9 +470,6 @@ engine_rebuild_routes :: proc(eng: ^Audio_Engine) {
 			if backend.open_capture_device != nil {
 				s.handle = backend.open_capture_device(backend.ctx, node_device_id(node), on_source_capture, s)
 			}
-		}
-		if s.handle != plat.INVALID_STREAM && backend.get_stream_format != nil {
-			s.format = backend.get_stream_format(backend.ctx, s.handle)
 		}
 	}
 }

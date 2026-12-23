@@ -47,6 +47,8 @@ accum_stereo_to_dst :: proc "contextless" (dst: [^]f32, frame_idx: u32, dst_chan
 	}
 }
 
+// The gain moves from start_gain to its final value across dst_frames, so that changes do not click.
+// speed uses up the source slightly faster or slower than normal, to follow a device whose clock differs.
 mix_add_resampled :: proc "contextless" (
 	rs:         ^Resampler,
 	src:        [^]f32,
@@ -57,14 +59,19 @@ mix_add_resampled :: proc "contextless" (
 	dst_fmt:    plat.Audio_Format,
 	gain:       f32,
 	muted:      bool,
+	start_gain: Maybe(f32) = nil,
+	speed:      f64 = 1.0,
 ) -> (written: u32, consumed: u32, peak: f32) {
 	if src_frames == 0 || dst_frames == 0 || src_fmt.sample_rate == 0 || dst_fmt.sample_rate == 0 || src_fmt.channels == 0 || dst_fmt.channels == 0 {
 		return 0, 0, 0
 	}
 
-	effective_gain := muted ? f32(0) : gain
+	end_gain := muted ? f32(0) : gain
+	effective_gain := start_gain.? or_else end_gain
+	gain_step := (end_gain - effective_gain) / f32(dst_frames)
 
-	if src_fmt.sample_rate == dst_fmt.sample_rate {
+	// Once it has stopped between two source frames, it has to continue from there.
+	if src_fmt.sample_rate == dst_fmt.sample_rate && speed == 1.0 && rs.frac_pos == 0 {
 		n := min(src_frames, dst_frames)
 		p: f32 = 0
 		for i in 0 ..< n {
@@ -75,6 +82,7 @@ mix_add_resampled :: proc "contextless" (
 			if effective_gain != 0 {
 				accum_stereo_to_dst(dst, i, dst_fmt.channels, l, r)
 			}
+			effective_gain += gain_step
 		}
 		if n > 0 {
 			l, r := sample_as_stereo(src, n - 1, src_fmt.channels)
@@ -84,7 +92,7 @@ mix_add_resampled :: proc "contextless" (
 		return n, n, p
 	}
 
-	step := f64(src_fmt.sample_rate) / f64(dst_fmt.sample_rate)
+	step := f64(src_fmt.sample_rate) / f64(dst_fmt.sample_rate) * speed
 	pos := rs.frac_pos
 	p: f32 = 0
 	out_i: u32 = 0
@@ -114,6 +122,7 @@ mix_add_resampled :: proc "contextless" (
 		if effective_gain != 0 {
 			accum_stereo_to_dst(dst, out_i, dst_fmt.channels, l, r)
 		}
+		effective_gain += gain_step
 
 		pos += step
 		out_i += 1

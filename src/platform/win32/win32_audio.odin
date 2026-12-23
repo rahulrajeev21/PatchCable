@@ -31,6 +31,7 @@ Win32_Stream :: struct {
 	stop_flag:    u32,
 	ready_event:  win32.HANDLE,
 	init_ok:      bool,
+	failed:       bool,
 	worker:       ^thread.Thread,
 }
 
@@ -57,6 +58,7 @@ make_win32_audio_backend :: proc(state: ^Win32_Audio_State) -> plat.Audio_Backen
 		close_stream           = win32_close_stream,
 		get_stream_format      = win32_get_stream_format,
 		set_app_default_output = win32_set_app_default_output,
+		reset_app_default_output = win32_reset_app_default_output,
 	}
 }
 
@@ -477,6 +479,24 @@ win32_set_app_default_output :: proc(ctx: rawptr, pid: u32, device_id: string) -
 	return ok
 }
 
+win32_reset_app_default_output :: proc(ctx: rawptr, pid: u32) -> bool {
+	st := cast(^Win32_Audio_State)ctx
+	if !st.initialized || st.policy_factory == nil || pid == 0 {
+		return false
+	}
+	// Without a device id, the app follows the system default again.
+	hr1 := st.policy_factory.vtbl.SetPersistedDefaultAudioEndpoint(st.policy_factory, pid, .eRender, .eMultimedia, nil)
+	hr2 := st.policy_factory.vtbl.SetPersistedDefaultAudioEndpoint(st.policy_factory, pid, .eRender, .eConsole, nil)
+	ok := hr1 >= 0 && hr2 >= 0
+	if ok {
+		plat.log_info("OS redirect undone for PID %d", pid)
+	} else {
+		// This also happens if the app has exited.
+		plat.log_warn("Could not undo OS redirect for PID %d (hr1=0x%08X, hr2=0x%08X)", pid, transmute(u32)hr1, transmute(u32)hr2)
+	}
+	return ok
+}
+
 Loopback_Handler :: struct {
 	vtbl:      ^IActivateAudioInterfaceCompletionHandler_VTable,
 	ref_count: u32,
@@ -694,7 +714,12 @@ capture_worker_proc :: proc(s: ^Win32_Stream) {
 
 		for {
 			packet_len: u32 = 0
-			if cap_client.vtbl.GetNextPacketSize(cap_client, &packet_len) < 0 || packet_len == 0 {
+			if cap_client.vtbl.GetNextPacketSize(cap_client, &packet_len) < 0 {
+				// The device has gone, or its format has changed.
+				sync.atomic_store(&s.failed, true)
+				break
+			}
+			if packet_len == 0 {
 				break
 			}
 			data_ptr: [^]u8
@@ -818,6 +843,8 @@ render_worker_proc :: proc(s: ^Win32_Stream) {
 
 		padding: u32 = 0
 		if client.vtbl.GetCurrentPadding(client, &padding) < 0 {
+			// The device has gone, or its format has changed.
+			sync.atomic_store(&s.failed, true)
 			continue
 		}
 		avail := buf_frames - padding
@@ -920,6 +947,9 @@ win32_get_stream_format :: proc(ctx: rawptr, handle: plat.Stream_Handle) -> plat
 	for i in 0 ..< MAX_WIN32_STREAMS {
 		s := &st.streams[i]
 		if s.active && s.handle == handle {
+			if sync.atomic_load(&s.failed) {
+				return {}
+			}
 			return s.format
 		}
 	}

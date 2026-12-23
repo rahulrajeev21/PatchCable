@@ -60,9 +60,12 @@ Audio_Backend :: struct {
 	open_process_loopback: proc(ctx: rawptr, pid: u32, cb: Audio_Capture_Proc, user_data: rawptr) -> Stream_Handle,
 	open_render_device:    proc(ctx: rawptr, device_id: string, cb: Audio_Render_Proc, user_data: rawptr) -> Stream_Handle,
 	close_stream:          proc(ctx: rawptr, handle: Stream_Handle),
+	// The sample rate is 0 if the stream has stopped working and has to be opened again.
 	get_stream_format:     proc(ctx: rawptr, handle: Stream_Handle) -> Audio_Format,
 
 	set_app_default_output: proc(ctx: rawptr, pid: u32, device_id: string) -> bool,
+	// Undoes set_app_default_output.
+	reset_app_default_output: proc(ctx: rawptr, pid: u32) -> bool,
 }
 
 Frame_Buffer :: struct {
@@ -106,6 +109,11 @@ get_app_data_dir :: proc(app_name: string = "PatchCable", allocator := context.a
 	when ODIN_OS == .Windows {
 		if base, ok := os.lookup_env("LOCALAPPDATA", context.temp_allocator); ok && len(base) > 0 {
 			dir, _ := filepath.join({base, app_name}, allocator)
+			return dir
+		}
+	} else when ODIN_OS == .Darwin {
+		if home, ok := os.lookup_env("HOME", context.temp_allocator); ok && len(home) > 0 {
+			dir, _ := filepath.join({home, "Library", "Application Support", app_name}, allocator)
 			return dir
 		}
 	} else {

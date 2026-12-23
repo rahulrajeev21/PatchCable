@@ -4,9 +4,9 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:time"
+import "core:mem"
 import "core:mem/virtual"
 import plat "platform"
-import win32_plat "platform/win32"
 import core "core"
 
 main :: proc() {
@@ -18,7 +18,8 @@ main :: proc() {
 	perm_alloc := virtual.arena_allocator(&perm_arena)
 
 	app_dir: string
-	when ODIN_DEBUG {
+	// On macOS the program is inside an app bundle, which must not change after it is signed.
+	when ODIN_DEBUG && ODIN_OS != .Darwin {
 		app_dir = filepath.dir(os.args[0])
 		if len(app_dir) == 0 {
 			app_dir = "."
@@ -29,31 +30,31 @@ main :: proc() {
 	logs_dir, _    := filepath.join({app_dir, "logs"}, perm_alloc)
 	log_path, _    := filepath.join({logs_dir, "patchcable.log"}, perm_alloc)
 	preset_path, _ := filepath.join({app_dir, "patchcable.preset"}, perm_alloc)
-	_ = os.make_directory(app_dir)
+	_ = os.make_directory_all(app_dir)
 	_ = os.make_directory(logs_dir)
 
 	plat.log_init(log_path)
 	defer plat.log_shutdown()
-	win32_plat.win32_install_crash_handler(logs_dir)
+	install_crash_handler(logs_dir)
 
 	sb         := new(core.Switchboard, perm_alloc)
 	engine     := new(core.Audio_Engine, perm_alloc)
 	ui         := new(core.UI_State, perm_alloc)
-	win_audio  := new(win32_plat.Win32_Audio_State, perm_alloc)
-	win_window := new(win32_plat.Win32_Window, perm_alloc)
+	win_audio  := new(OS_Audio_State, perm_alloc)
+	win_window := new(OS_Window, perm_alloc)
 
-	backend := win32_plat.make_win32_audio_backend(win_audio)
+	backend := make_audio_backend(win_audio)
 	if !backend.init(backend.ctx) {
-		plat.log_error("Failed to initialize Win32 WASAPI audio backend")
+		plat.log_error("Failed to initialize audio backend")
 		return
 	}
 	defer backend.shutdown(backend.ctx)
 
-	if !win32_plat.win32_window_create(win_window, "PatchCable", 1180, 720) {
-		plat.log_error("Failed to create Win32 window")
+	if !window_create(win_window, "PatchCable", 1180, 720) {
+		plat.log_error("Failed to create window")
 		return
 	}
-	defer win32_plat.win32_window_destroy(win_window)
+	defer window_destroy(win_window)
 
 	core.switchboard_init(sb)
 	core.sync_from_platform(sb, &backend)
@@ -71,12 +72,13 @@ main :: proc() {
 	}
 
 	last_refresh := time.now()
+	drawn := new(Drawn_State, perm_alloc)
 
 	for win_window.running {
 		free_all(context.temp_allocator)
 		frame_start := time.now()
 
-		input := win32_plat.win32_window_poll_input(win_window)
+		input := window_poll_input(win_window)
 		if !win_window.running {
 			break
 		}
@@ -87,8 +89,11 @@ main :: proc() {
 		}
 
 		if !win_window.in_tray {
-			fb := win32_plat.win32_window_framebuffer(win_window)
-			action := core.ui_update_and_render(ui, sb, &fb, &input)
+			action := core.UI_Action.None
+			if !SKIPS_UNCHANGED_FRAMES || needs_drawing(drawn, ui, sb, input, win_window.width, win_window.height) {
+				fb := window_framebuffer(win_window)
+				action = core.ui_update_and_render(ui, sb, &fb, &input)
+			}
 
 			#partial switch action {
 			case .Refresh_Devices:
@@ -126,10 +131,10 @@ main :: proc() {
 				plat.log_info("Cleared all cables")
 
 			case .Minimize_To_Tray:
-				win32_plat.win32_window_minimize_to_tray(win_window)
+				window_minimize_to_tray(win_window)
 			}
 
-			win32_plat.win32_window_present(win_window)
+			window_present(win_window)
 		}
 
 		core.engine_sync(engine)
@@ -140,4 +145,28 @@ main :: proc() {
 			time.sleep(target - elapsed)
 		}
 	}
+}
+
+// What the last frame was drawn from.
+Drawn_State :: struct {
+	ui:            core.UI_State,
+	sb:            core.Switchboard,
+	input:         plat.Input_State,
+	width, height: i32,
+	time:          time.Tick,
+}
+
+// Drawing costs far more than everything else the app does, so a frame that would look the same is skipped. The user's
+// actions show at once. Other changes, mostly the level meters, show at most 30 times per second.
+needs_drawing :: proc(drawn: ^Drawn_State, ui: ^core.UI_State, sb: ^core.Switchboard, input: plat.Input_State, width, height: i32) -> bool {
+	METER_INTERVAL :: 30 * time.Millisecond
+
+	is_same := input == drawn.input && width == drawn.width && height == drawn.height &&
+	           mem.compare_ptrs(ui, &drawn.ui, size_of(ui^)) == 0
+	if is_same && (time.tick_since(drawn.time) < METER_INTERVAL || mem.compare_ptrs(sb, &drawn.sb, size_of(sb^)) == 0) {
+		return false
+	}
+	// Taken before drawing, which can change the UI state again and then needs another frame.
+	drawn^ = {ui^, sb^, input, width, height, time.tick_now()}
+	return true
 }

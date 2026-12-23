@@ -33,6 +33,8 @@ Mock_Backend_State :: struct {
 
 	redirects:      [8]Mock_OS_Redirect,
 	redirect_count: int,
+	resets:         [8]u32,
+	reset_count:    int,
 }
 
 @(private="file")
@@ -143,6 +145,14 @@ mock_make_backend :: proc(st: ^Mock_Backend_State) -> plat.Audio_Backend {
 			}
 			return true
 		},
+		reset_app_default_output = proc(ctx: rawptr, pid: u32) -> bool {
+			m := cast(^Mock_Backend_State)ctx
+			if m.reset_count < len(m.resets) {
+				m.resets[m.reset_count] = pid
+				m.reset_count += 1
+			}
+			return true
+		},
 	}
 }
 
@@ -190,7 +200,10 @@ test_engine_mic_to_headphones_audio_flow :: proc(t: ^testing.T) {
 	for i in 0 ..< len(in_samples) {
 		in_samples[i] = 0.6
 	}
-	cap_s.capture_cb(cap_s.user_data, raw_data(in_samples[:]), 441, cap_s.format)
+	// Playback starts once there is enough audio to keep going.
+	for _ in 0 ..< 3 {
+		cap_s.capture_cb(cap_s.user_data, raw_data(in_samples[:]), 441, cap_s.format)
+	}
 
 	out_samples: [480 * 2]f32
 	ren_s.render_cb(ren_s.user_data, raw_data(out_samples[:]), 480, ren_s.format)
@@ -269,4 +282,115 @@ test_engine_silent_chrome_to_obs_and_vlc_to_speakers :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, chrome_loopback_open, "Process Loopback should open for Chrome fan-out")
 	testing.expect(t, hp_render_open, "Render stream should open for Headphones fan-out")
+}
+
+@(private="file")
+add_endpoint :: proc(m: ^Mock_Backend_State, kind: plat.Endpoint_Kind, id: string) {
+	e := &m.endpoints[m.ep_count]
+	m.ep_count += 1
+	e^ = {kind = kind, format = {48000, 2}, is_active = true}
+	e.id_len = plat.copy_str_to_buf(e.id[:], id)
+	e.name_len = plat.copy_str_to_buf(e.name[:], id)
+}
+
+@(private="file")
+add_app :: proc(m: ^Mock_Backend_State, pid: u32, name: string) {
+	a := &m.sessions[m.sess_count]
+	m.sess_count += 1
+	a^ = {pid = pid, is_active = true}
+	a.name_len = plat.copy_str_to_buf(a.name[:], name)
+}
+
+@(private="file")
+open_stream_count :: proc(m: ^Mock_Backend_State) -> int {
+	count := 0
+	for s in m.streams {
+		if s.active {
+			count += 1
+		}
+	}
+	return count
+}
+
+@(test)
+test_engine_changes_do_not_reopen_other_streams :: proc(t: ^testing.T) {
+	mock_state: Mock_Backend_State
+	add_endpoint(&mock_state, .Hardware_Input, "mic")
+	add_endpoint(&mock_state, .Hardware_Input, "line")
+	add_endpoint(&mock_state, .Hardware_Output, "speakers")
+	backend := mock_make_backend(&mock_state)
+
+	sb := new(core.Switchboard)
+	defer free(sb)
+	core.switchboard_init(sb)
+	core.sync_from_platform(sb, &backend)
+	eng := new(core.Audio_Engine)
+	defer free(eng)
+	core.engine_init(eng, sb, &backend)
+
+	mic  := core.find_node_by_name_and_side(sb, "mic", .Source)
+	line := core.find_node_by_name_and_side(sb, "line", .Source)
+	spk  := core.find_node_by_name_and_side(sb, "speakers", .Destination)
+	first, _ := core.connect_cable(sb, mic.id, spk.id)
+	core.engine_sync(eng)
+	testing.expect_value(t, open_stream_count(&mock_state), 2)
+	opened := mock_state.next_handle
+
+	core.set_cable_gain(sb, first, 0.5)
+	core.engine_sync(eng)
+	core.toggle_cable_mute(sb, first)
+	core.engine_sync(eng)
+	add_app(&mock_state, 7, "player")
+	core.sync_from_platform(sb, &backend)
+	core.engine_sync(eng)
+	testing.expect_value(t, mock_state.next_handle, opened)
+
+	second, _ := core.connect_cable(sb, line.id, spk.id)
+	core.engine_sync(eng)
+	testing.expect_value(t, mock_state.next_handle, opened + 1)
+	core.disconnect_cable(sb, first)
+	core.engine_sync(eng)
+	testing.expect_value(t, mock_state.next_handle, opened + 1)
+	testing.expect_value(t, open_stream_count(&mock_state), 2)
+
+	core.disconnect_cable(sb, second)
+	core.engine_sync(eng)
+	testing.expect_value(t, open_stream_count(&mock_state), 0)
+	core.engine_shutdown(eng)
+}
+
+@(test)
+test_engine_gives_apps_their_output_back :: proc(t: ^testing.T) {
+	mock_state: Mock_Backend_State
+	add_endpoint(&mock_state, .Hardware_Output, "speakers")
+	add_app(&mock_state, 7, "player")
+	add_app(&mock_state, 8, "browser")
+	backend := mock_make_backend(&mock_state)
+
+	sb := new(core.Switchboard)
+	defer free(sb)
+	core.switchboard_init(sb)
+	core.sync_from_platform(sb, &backend)
+	eng := new(core.Audio_Engine)
+	defer free(eng)
+	core.engine_init(eng, sb, &backend)
+
+	player  := core.find_node_by_pid(sb, 7)
+	browser := core.find_node_by_pid(sb, 8)
+	spk     := core.find_node_by_name_and_side(sb, "speakers", .Destination)
+	cable, _ := core.connect_cable(sb, player.id, spk.id)
+	core.connect_cable(sb, browser.id, spk.id)
+	core.engine_sync(eng)
+	testing.expect_value(t, mock_state.redirect_count, 2)
+	testing.expect_value(t, mock_state.reset_count, 0)
+
+	core.disconnect_cable(sb, cable)
+	core.engine_sync(eng)
+	testing.expect_value(t, mock_state.redirect_count, 2)
+	testing.expect_value(t, mock_state.reset_count, 1)
+	testing.expect_value(t, mock_state.resets[0], u32(7))
+
+	core.engine_shutdown(eng)
+	testing.expect_value(t, mock_state.reset_count, 2)
+	testing.expect_value(t, mock_state.resets[1], u32(8))
 }
